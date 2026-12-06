@@ -10,6 +10,7 @@
 #include <lwip/sockets.h>
 #include <Update.h>
 #include "esp_netif.h"
+#include "dhcpserver/dhcpserver.h"
 #include "fw_update.h"
 #include "qrcode.h"
 #include "log.h"
@@ -28,6 +29,10 @@ static volatile uint32_t g_lapIp   = 0;   // the last mDNS answer
 // The MSP peer is FPV C5 Lap Timer: it asked the bridge to watch the
 // radios' links (0x0F03), which RotorHazard's plugin never does.
 static volatile bool     g_peerIsLap = false;
+// Host mode: FPV C5 Lap Timer's address when it is a fixed one (not given by
+// this access point's DHCP), kept out of the DHCP range (widenDhcpRange).
+static uint32_t          g_lapFixedIp = 0;
+static void widenDhcpRange(bool host);
 static MSP            mspFromTcp;
 static MSP            mspFromUart;
 static HardwareSerial uart(1);
@@ -302,26 +307,34 @@ static void handlePacketFromUart(mspPacket_t *pkt)
 
 // ── HTML helpers ──────────────────────────────────────────────────────────────
 
+// The netpack's WiFi in the header, drawn like FPV C5 Lap Timer's: client
+// mode the router's signal as 4 bars and dBm (-55 and up 4 bars, -65 3 green,
+// -75 2 yellow, below that 1 red); host mode its channel and the devices on
+// it. The page asks /rssi for it again every second.
 static String rssiBar()
 {
+    String h = "<span id='wr' class='wr";
     if (g_hostActive) {
         char hb[48];
-        snprintf(hb, sizeof hb, "%s ch%u · %d", L("Host", "ホスト"), g_hostCh, WiFi.softAPgetStationNum());
-        return String(hb);
+        snprintf(hb, sizeof hb, "'>%s ch%u · %d", L("Host", "ホスト"), g_hostCh, WiFi.softAPgetStationNum());
+        h += hb;
+    } else if (apModeActive) {
+        h += "'>"; h += L("AP Mode", "APモード");
+    } else if (WiFi.status() != WL_CONNECTED) {
+        h += " bad'>"; h += L("WiFi not connected", "WiFi 未接続");
+    } else {
+        int rssi = WiFi.RSSI();
+        int n = rssi >= -55 ? 4 : rssi >= -65 ? 3 : rssi >= -75 ? 2 : 1;
+        h += n >= 3 ? " good" : n == 2 ? " weak" : " bad";
+        h += "' title='";
+        h += n == 1 ? L("Weak: move the netpack or the router", "弱い：netpack かルーターの置き場所を見直してください")
+           : n == 2 ? L("Fairly weak", "やや弱い") : L("Good", "良好");
+        h += "'><span class='wb'>";
+        for (int k = 1; k <= 4; k++) h += k <= n ? "<i class='on'></i>" : "<i></i>";
+        h += "</span>"; h += rssi; h += "dBm";
     }
-    if (apModeActive)
-        return L("AP Mode", "APモード");
-    if (WiFi.status() != WL_CONNECTED)
-        return "--";
-    int rssi = WiFi.RSSI();
-    const char *bar;
-    if      (rssi >= -50) bar = "▂▄▆█";
-    else if (rssi >= -60) bar = "▂▄▆░";
-    else if (rssi >= -70) bar = "▂▄░░";
-    else                   bar = "▂░░░";
-    char buf[40];
-    snprintf(buf, sizeof(buf), "%s %d dBm", bar, rssi);
-    return String(buf);
+    h += "</span>";
+    return h;
 }
 
 static String htmlHead(const char *title)
@@ -336,7 +349,14 @@ static String htmlHead(const char *title)
          "h1{font-size:1.25em;color:#f0f0f0;margin:0 0 2px}"
          "h2{font-size:1.05em;color:#aaa;margin:12px 0 4px}"
          ".topbar{display:flex;align-items:baseline;justify-content:space-between;flex-wrap:wrap}"
-         ".rssi{font-size:.78em;color:#fff;letter-spacing:.5px}"
+         // 1.5 times FPV C5 Lap Timer's size, to read at a glance on a phone.
+         ".wr{display:inline-flex;align-items:flex-end;gap:6px;font-size:1.17em;font-family:monospace;"
+         "color:#8b949e;white-space:nowrap}"
+         ".wb{display:inline-flex;align-items:flex-end;gap:2px;height:16.5px}"
+         ".wb i{display:block;width:4.5px;background:#30363d;border-radius:1px}"
+         ".wb i:nth-child(1){height:4.5px}.wb i:nth-child(2){height:7.5px}.wb i:nth-child(3){height:12px}.wb i:nth-child(4){height:16.5px}"
+         ".wb i.on{background:currentColor}"
+         ".wr.good{color:#3fb950}.wr.weak{color:#d29922;font-weight:bold}.wr.bad{color:#f85149;font-weight:bold}"
          "nav{display:flex;align-items:center;gap:10px;margin:6px 0}"
          "nav a{text-decoration:none;color:#5b9bd5;font-size:.9em}"
          "nav a:hover{color:#79b8f3}"
@@ -379,7 +399,12 @@ static String htmlHead(const char *title)
          ".ipgrid{display:grid;grid-template-columns:1fr 1fr;gap:0 10px}"
          "</style></head><body>";
     h += "<div class='topbar'><h1>ELRS-NETpack</h1>";
-    h += "<span class='rssi'>"; h += rssiBar(); h += "</span></div>";
+    h += rssiBar(); h += "</div>";
+    // The signal again every second, as on FPV C5 Lap Timer (not while the
+    // page is in the background).
+    h += "<script>setInterval(function(){if(document.hidden)return;"
+         "fetch('/rssi',{cache:'no-store'}).then(function(r){return r.ok?r.text():null})"
+         ".then(function(t){var e=document.getElementById('wr');if(t&&e)e.outerHTML=t}).catch(function(){})},1000)</script>";
     h += "<nav>";
     h += "<a href='/wifi'>WiFi</a>";
     h += "<a href='/voltage'>"; h += L("Voltage", "電圧"); h += "</a>";
@@ -966,6 +991,7 @@ static void startCaptivePortal()
     if (configured) esp_wifi_set_bandwidth(WIFI_IF_STA, WIFI_BW_HT20);   // before it joins
     esp_wifi_set_max_tx_power(84);
     WiFi.softAP(ap_ssid, ap_password);
+    widenDhcpRange(false);
     // 20 MHz wide, as every WiFi here (host mode, client mode, FPV C5 Lap
     // Timer): 40 MHz covers the neighbouring channels for no gain.
     esp_wifi_set_bandwidth(WIFI_IF_AP, WIFI_BW_HT20);
@@ -1095,6 +1121,41 @@ static void dnsRelayPoll()
     }
 }
 
+// The access point's DHCP server hands out 100 addresses (.2 - .101), not
+// the 11 (.2 - .12) the library sets. The server (built into ESP-IDF)
+// remembers only 8 devices: past that it forgets the oldest lease, even of a
+// device still on the WiFi (FPV C5 Lap Timer, there all day, first). With 11
+// addresses the one forgotten soon went to the next phone: two devices with
+// one address, and the timer's connection (OSD, links) gone. The server hands
+// addresses out in turn, so with 100 a forgotten one isn't given out again
+// for a long time; its device gets a new address when it next renews.
+// Host mode: a fixed address the timer had (g_lapFixedIp) is kept out (the
+// range starts after it, still 100 addresses). Called with the access point
+// up: the server is stopped, given the range and started again.
+static void widenDhcpRange(bool host)
+{
+    esp_netif_t *ap = WiFi.AP.netif();
+    if (!ap) return;
+    IPAddress me = WiFi.softAPIP();
+    int first = me[3] + 1;
+    IPAddress fx(g_lapFixedIp);
+    if (host && g_lapFixedIp && fx[0] == me[0] && fx[1] == me[1] && fx[2] == me[2] &&
+        fx[3] >= first && fx[3] < first + DHCPS_MAX_LEASE)
+        first = fx[3] + 1;
+    if (first + DHCPS_MAX_LEASE - 1 > 254) first = 255 - DHCPS_MAX_LEASE;
+    dhcps_lease_t lease = {};
+    lease.enable = true;
+    lease.start_ip.addr = (uint32_t)IPAddress(me[0], me[1], me[2], first);
+    lease.end_ip.addr   = (uint32_t)IPAddress(me[0], me[1], me[2], first + DHCPS_MAX_LEASE - 1);
+    esp_netif_dhcps_stop(ap);
+    esp_err_t set = esp_netif_dhcps_option(ap, ESP_NETIF_OP_SET, ESP_NETIF_REQUESTED_IP_ADDRESS, &lease, sizeof lease);
+    esp_err_t start = esp_netif_dhcps_start(ap);
+    if (set != ESP_OK || start != ESP_OK)
+        LOG.printf("[ap] DHCP range not widened (0x%x, 0x%x)\n", (unsigned)set, (unsigned)start);
+    else
+        LOG.printf("[ap] DHCP %d.%d.%d.%d - .%d\n", me[0], me[1], me[2], first, first + DHCPS_MAX_LEASE - 1);
+}
+
 static void startHost()
 {
     if (g_wifiBuzzerActive) { buzzerRawOff(); g_wifiBuzzerActive = false; }
@@ -1115,6 +1176,7 @@ static void startHost()
         LOG.printf("[host] ch %u refused — ch %u\n", g_hostCh, HOST_CH_DEFAULT);
         WiFi.softAP(g_hostSsid.c_str(), pass, HOST_CH_DEFAULT, 0, maxSta);
     }
+    widenDhcpRange(true);
     // 20 MHz wide: 40 MHz covers the neighbouring channels for no gain.
     esp_wifi_set_bandwidth(WIFI_IF_AP, WIFI_BW_HT20);
     apModeActive = false;
@@ -1146,6 +1208,19 @@ static void learnLapMac()
     int n = sl.num < HOST_MAX_STA ? sl.num : HOST_MAX_STA;
     for (int i = 0; i < n; i++) memcpy(pairs[i].mac, sl.sta[i].mac, 6);
     if (esp_netif_dhcps_get_clients_by_mac(WiFi.AP.netif(), n, pairs) != ESP_OK) return;
+    // Not one of our DHCP addresses: the timer has a fixed one. Kept, so the
+    // next start's DHCP range leaves it out (0: from our DHCP).
+    bool fromDhcp = false;
+    for (int i = 0; i < n; i++) fromDhcp |= pairs[i].ip.addr == ip;
+    uint32_t fixed = fromDhcp ? 0 : ip;
+    if (fixed != g_lapFixedIp) {
+        g_lapFixedIp = fixed;
+        Preferences pr;
+        pr.begin("elrs", false);
+        pr.putUInt("lapFixIp", fixed);
+        pr.end();
+        if (fixed) LOG.printf("[host] FPV C5 Lap Timer has a fixed address %s\n", IPAddress(fixed).toString().c_str());
+    }
     for (int i = 0; i < n; i++) {
         if (pairs[i].ip.addr != ip) continue;
         if (!g_lapMacKnown || memcmp(g_lapMac, pairs[i].mac, 6)) {
@@ -1644,6 +1719,7 @@ static void loadPrefs()
     g_hostPhones       = prefs.getUChar("hMax",       HOST_PHONES_DEFAULT);
     if (g_hostPhones < 1 || g_hostPhones > HOST_PHONES_MAX) g_hostPhones = HOST_PHONES_DEFAULT;
     g_lapMacKnown      = prefs.getBytes("lapMac", g_lapMac, 6) == 6;
+    g_lapFixedIp       = prefs.getUInt("lapFixIp", 0);
     if (!g_hostSsid.length()) g_hostSsid = HOST_SSID_DEFAULT;
     if (prefs.getBool("nets", false)) {
         for (int i = 0; i < STA_NETS; i++) {
@@ -1803,6 +1879,7 @@ void setup()
     webServer.on("/voltage",             HTTP_POST, handleVoltagePost);
     webServer.on("/voltage/cal",         HTTP_POST, handleVoltageCal);
     webServer.on("/lang",                HTTP_GET,  handleLangToggle);
+    webServer.on("/rssi",                HTTP_GET,  [] { webServer.send(200, "text/html", rssiBar()); });   // the header's signal
     // Firmware update: from the internet (client mode, through the router) or a file.
     fwUpdateRoutes(
         [] { return (!g_hostActive && !apModeActive && WiFi.status() == WL_CONNECTED) ; },
