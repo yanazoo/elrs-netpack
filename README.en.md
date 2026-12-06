@@ -261,6 +261,7 @@ Changing the connection or the host's WiFi restarts the netpack after saving.
 3. Put FPV C5 Lap Timer in **client mode** with this SSID and password. Leave its netpack address at `auto`: it finds the netpack as `elrs-netpack.local`.
 4. Phones join the same WiFi; the "**FPV C5 Lap Timer**" link at the top of the netpack's page opens its screen (the MSP peer, or `fpv-c5-lt.local` found on the same WiFi).
 5. Phones / PCs **up to the number set** (default 5); one more place is always free for FPV C5 Lap Timer. The page lists the devices on the WiFi with their signal.
+   - Addresses handed out: `192.168.4.2` to `192.168.4.101`, 100 of them (v2.3.9). If FPV C5 Lap Timer has a fixed address, it is left out (from the netpack's next start after it has seen that address). For a fixed address, `192.168.4.102` or above is safest.
 6. To go back, pick "Client" and save.
 
 ---

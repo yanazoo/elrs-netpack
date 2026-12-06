@@ -10,6 +10,7 @@
 #include <lwip/sockets.h>
 #include <Update.h>
 #include "esp_netif.h"
+#include "dhcpserver/dhcpserver.h"
 #include "fw_update.h"
 #include "qrcode.h"
 #include "log.h"
@@ -28,6 +29,10 @@ static volatile uint32_t g_lapIp   = 0;   // the last mDNS answer
 // The MSP peer is FPV C5 Lap Timer: it asked the bridge to watch the
 // radios' links (0x0F03), which RotorHazard's plugin never does.
 static volatile bool     g_peerIsLap = false;
+// Host mode: FPV C5 Lap Timer's address when it is a fixed one (not given by
+// this access point's DHCP), kept out of the DHCP range (widenDhcpRange).
+static uint32_t          g_lapFixedIp = 0;
+static void widenDhcpRange(bool host);
 static MSP            mspFromTcp;
 static MSP            mspFromUart;
 static HardwareSerial uart(1);
@@ -966,6 +971,7 @@ static void startCaptivePortal()
     if (configured) esp_wifi_set_bandwidth(WIFI_IF_STA, WIFI_BW_HT20);   // before it joins
     esp_wifi_set_max_tx_power(84);
     WiFi.softAP(ap_ssid, ap_password);
+    widenDhcpRange(false);
     // 20 MHz wide, as every WiFi here (host mode, client mode, FPV C5 Lap
     // Timer): 40 MHz covers the neighbouring channels for no gain.
     esp_wifi_set_bandwidth(WIFI_IF_AP, WIFI_BW_HT20);
@@ -1095,6 +1101,41 @@ static void dnsRelayPoll()
     }
 }
 
+// The access point's DHCP server hands out 100 addresses (.2 - .101), not
+// the 11 (.2 - .12) the library sets. The server (built into ESP-IDF)
+// remembers only 8 devices: past that it forgets the oldest lease, even of a
+// device still on the WiFi (FPV C5 Lap Timer, there all day, first). With 11
+// addresses the one forgotten soon went to the next phone: two devices with
+// one address, and the timer's connection (OSD, links) gone. The server hands
+// addresses out in turn, so with 100 a forgotten one isn't given out again
+// for a long time; its device gets a new address when it next renews.
+// Host mode: a fixed address the timer had (g_lapFixedIp) is kept out (the
+// range starts after it, still 100 addresses). Called with the access point
+// up: the server is stopped, given the range and started again.
+static void widenDhcpRange(bool host)
+{
+    esp_netif_t *ap = WiFi.AP.netif();
+    if (!ap) return;
+    IPAddress me = WiFi.softAPIP();
+    int first = me[3] + 1;
+    IPAddress fx(g_lapFixedIp);
+    if (host && g_lapFixedIp && fx[0] == me[0] && fx[1] == me[1] && fx[2] == me[2] &&
+        fx[3] >= first && fx[3] < first + DHCPS_MAX_LEASE)
+        first = fx[3] + 1;
+    if (first + DHCPS_MAX_LEASE - 1 > 254) first = 255 - DHCPS_MAX_LEASE;
+    dhcps_lease_t lease = {};
+    lease.enable = true;
+    lease.start_ip.addr = (uint32_t)IPAddress(me[0], me[1], me[2], first);
+    lease.end_ip.addr   = (uint32_t)IPAddress(me[0], me[1], me[2], first + DHCPS_MAX_LEASE - 1);
+    esp_netif_dhcps_stop(ap);
+    esp_err_t set = esp_netif_dhcps_option(ap, ESP_NETIF_OP_SET, ESP_NETIF_REQUESTED_IP_ADDRESS, &lease, sizeof lease);
+    esp_err_t start = esp_netif_dhcps_start(ap);
+    if (set != ESP_OK || start != ESP_OK)
+        LOG.printf("[ap] DHCP range not widened (0x%x, 0x%x)\n", (unsigned)set, (unsigned)start);
+    else
+        LOG.printf("[ap] DHCP %d.%d.%d.%d - .%d\n", me[0], me[1], me[2], first, first + DHCPS_MAX_LEASE - 1);
+}
+
 static void startHost()
 {
     if (g_wifiBuzzerActive) { buzzerRawOff(); g_wifiBuzzerActive = false; }
@@ -1115,6 +1156,7 @@ static void startHost()
         LOG.printf("[host] ch %u refused — ch %u\n", g_hostCh, HOST_CH_DEFAULT);
         WiFi.softAP(g_hostSsid.c_str(), pass, HOST_CH_DEFAULT, 0, maxSta);
     }
+    widenDhcpRange(true);
     // 20 MHz wide: 40 MHz covers the neighbouring channels for no gain.
     esp_wifi_set_bandwidth(WIFI_IF_AP, WIFI_BW_HT20);
     apModeActive = false;
@@ -1146,6 +1188,19 @@ static void learnLapMac()
     int n = sl.num < HOST_MAX_STA ? sl.num : HOST_MAX_STA;
     for (int i = 0; i < n; i++) memcpy(pairs[i].mac, sl.sta[i].mac, 6);
     if (esp_netif_dhcps_get_clients_by_mac(WiFi.AP.netif(), n, pairs) != ESP_OK) return;
+    // Not one of our DHCP addresses: the timer has a fixed one. Kept, so the
+    // next start's DHCP range leaves it out (0: from our DHCP).
+    bool fromDhcp = false;
+    for (int i = 0; i < n; i++) fromDhcp |= pairs[i].ip.addr == ip;
+    uint32_t fixed = fromDhcp ? 0 : ip;
+    if (fixed != g_lapFixedIp) {
+        g_lapFixedIp = fixed;
+        Preferences pr;
+        pr.begin("elrs", false);
+        pr.putUInt("lapFixIp", fixed);
+        pr.end();
+        if (fixed) LOG.printf("[host] FPV C5 Lap Timer has a fixed address %s\n", IPAddress(fixed).toString().c_str());
+    }
     for (int i = 0; i < n; i++) {
         if (pairs[i].ip.addr != ip) continue;
         if (!g_lapMacKnown || memcmp(g_lapMac, pairs[i].mac, 6)) {
@@ -1644,6 +1699,7 @@ static void loadPrefs()
     g_hostPhones       = prefs.getUChar("hMax",       HOST_PHONES_DEFAULT);
     if (g_hostPhones < 1 || g_hostPhones > HOST_PHONES_MAX) g_hostPhones = HOST_PHONES_DEFAULT;
     g_lapMacKnown      = prefs.getBytes("lapMac", g_lapMac, 6) == 6;
+    g_lapFixedIp       = prefs.getUInt("lapFixIp", 0);
     if (!g_hostSsid.length()) g_hostSsid = HOST_SSID_DEFAULT;
     if (prefs.getBool("nets", false)) {
         for (int i = 0; i < STA_NETS; i++) {
