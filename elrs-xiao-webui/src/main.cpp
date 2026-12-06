@@ -349,12 +349,12 @@ static String htmlHead(const char *title)
          "h1{font-size:1.25em;color:#f0f0f0;margin:0 0 2px}"
          "h2{font-size:1.05em;color:#aaa;margin:12px 0 4px}"
          ".topbar{display:flex;align-items:baseline;justify-content:space-between;flex-wrap:wrap}"
-         // Twice FPV C5 Lap Timer's size, to read at a glance on a phone.
-         ".wr{display:inline-flex;align-items:flex-end;gap:6px;font-size:1.56em;font-family:monospace;"
+         // 1.5 times FPV C5 Lap Timer's size, to read at a glance on a phone.
+         ".wr{display:inline-flex;align-items:flex-end;gap:6px;font-size:1.17em;font-family:monospace;"
          "color:#8b949e;white-space:nowrap}"
-         ".wb{display:inline-flex;align-items:flex-end;gap:2px;height:22px}"
-         ".wb i{display:block;width:6px;background:#30363d;border-radius:1px}"
-         ".wb i:nth-child(1){height:6px}.wb i:nth-child(2){height:10px}.wb i:nth-child(3){height:16px}.wb i:nth-child(4){height:22px}"
+         ".wb{display:inline-flex;align-items:flex-end;gap:2px;height:16.5px}"
+         ".wb i{display:block;width:4.5px;background:#30363d;border-radius:1px}"
+         ".wb i:nth-child(1){height:4.5px}.wb i:nth-child(2){height:7.5px}.wb i:nth-child(3){height:12px}.wb i:nth-child(4){height:16.5px}"
          ".wb i.on{background:currentColor}"
          ".wr.good{color:#3fb950}.wr.weak{color:#d29922;font-weight:bold}.wr.bad{color:#f85149;font-weight:bold}"
          "nav{display:flex;align-items:center;gap:10px;margin:6px 0}"
