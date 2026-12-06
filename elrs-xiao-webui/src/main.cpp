@@ -307,26 +307,34 @@ static void handlePacketFromUart(mspPacket_t *pkt)
 
 // ── HTML helpers ──────────────────────────────────────────────────────────────
 
+// The netpack's WiFi in the header, drawn like FPV C5 Lap Timer's: client
+// mode the router's signal as 4 bars and dBm (-55 and up 4 bars, -65 3 green,
+// -75 2 yellow, below that 1 red); host mode its channel and the devices on
+// it. The page asks /rssi for it again every second.
 static String rssiBar()
 {
+    String h = "<span id='wr' class='wr";
     if (g_hostActive) {
         char hb[48];
-        snprintf(hb, sizeof hb, "%s ch%u · %d", L("Host", "ホスト"), g_hostCh, WiFi.softAPgetStationNum());
-        return String(hb);
+        snprintf(hb, sizeof hb, "'>%s ch%u · %d", L("Host", "ホスト"), g_hostCh, WiFi.softAPgetStationNum());
+        h += hb;
+    } else if (apModeActive) {
+        h += "'>"; h += L("AP Mode", "APモード");
+    } else if (WiFi.status() != WL_CONNECTED) {
+        h += " bad'>"; h += L("WiFi not connected", "WiFi 未接続");
+    } else {
+        int rssi = WiFi.RSSI();
+        int n = rssi >= -55 ? 4 : rssi >= -65 ? 3 : rssi >= -75 ? 2 : 1;
+        h += n >= 3 ? " good" : n == 2 ? " weak" : " bad";
+        h += "' title='";
+        h += n == 1 ? L("Weak: move the netpack or the router", "弱い：netpack かルーターの置き場所を見直してください")
+           : n == 2 ? L("Fairly weak", "やや弱い") : L("Good", "良好");
+        h += "'><span class='wb'>";
+        for (int k = 1; k <= 4; k++) h += k <= n ? "<i class='on'></i>" : "<i></i>";
+        h += "</span>"; h += rssi; h += "dBm";
     }
-    if (apModeActive)
-        return L("AP Mode", "APモード");
-    if (WiFi.status() != WL_CONNECTED)
-        return "--";
-    int rssi = WiFi.RSSI();
-    const char *bar;
-    if      (rssi >= -50) bar = "▂▄▆█";
-    else if (rssi >= -60) bar = "▂▄▆░";
-    else if (rssi >= -70) bar = "▂▄░░";
-    else                   bar = "▂░░░";
-    char buf[40];
-    snprintf(buf, sizeof(buf), "%s %d dBm", bar, rssi);
-    return String(buf);
+    h += "</span>";
+    return h;
 }
 
 static String htmlHead(const char *title)
@@ -341,7 +349,13 @@ static String htmlHead(const char *title)
          "h1{font-size:1.25em;color:#f0f0f0;margin:0 0 2px}"
          "h2{font-size:1.05em;color:#aaa;margin:12px 0 4px}"
          ".topbar{display:flex;align-items:baseline;justify-content:space-between;flex-wrap:wrap}"
-         ".rssi{font-size:.78em;color:#fff;letter-spacing:.5px}"
+         ".wr{display:inline-flex;align-items:flex-end;gap:4px;font-size:.78em;font-family:monospace;"
+         "color:#8b949e;white-space:nowrap}"
+         ".wb{display:inline-flex;align-items:flex-end;gap:1px;height:11px}"
+         ".wb i{display:block;width:3px;background:#30363d;border-radius:1px}"
+         ".wb i:nth-child(1){height:3px}.wb i:nth-child(2){height:5px}.wb i:nth-child(3){height:8px}.wb i:nth-child(4){height:11px}"
+         ".wb i.on{background:currentColor}"
+         ".wr.good{color:#3fb950}.wr.weak{color:#d29922;font-weight:bold}.wr.bad{color:#f85149;font-weight:bold}"
          "nav{display:flex;align-items:center;gap:10px;margin:6px 0}"
          "nav a{text-decoration:none;color:#5b9bd5;font-size:.9em}"
          "nav a:hover{color:#79b8f3}"
@@ -384,7 +398,12 @@ static String htmlHead(const char *title)
          ".ipgrid{display:grid;grid-template-columns:1fr 1fr;gap:0 10px}"
          "</style></head><body>";
     h += "<div class='topbar'><h1>ELRS-NETpack</h1>";
-    h += "<span class='rssi'>"; h += rssiBar(); h += "</span></div>";
+    h += rssiBar(); h += "</div>";
+    // The signal again every second, as on FPV C5 Lap Timer (not while the
+    // page is in the background).
+    h += "<script>setInterval(function(){if(document.hidden)return;"
+         "fetch('/rssi',{cache:'no-store'}).then(function(r){return r.ok?r.text():null})"
+         ".then(function(t){var e=document.getElementById('wr');if(t&&e)e.outerHTML=t}).catch(function(){})},1000)</script>";
     h += "<nav>";
     h += "<a href='/wifi'>WiFi</a>";
     h += "<a href='/voltage'>"; h += L("Voltage", "電圧"); h += "</a>";
@@ -1859,6 +1878,7 @@ void setup()
     webServer.on("/voltage",             HTTP_POST, handleVoltagePost);
     webServer.on("/voltage/cal",         HTTP_POST, handleVoltageCal);
     webServer.on("/lang",                HTTP_GET,  handleLangToggle);
+    webServer.on("/rssi",                HTTP_GET,  [] { webServer.send(200, "text/html", rssiBar()); });   // the header's signal
     // Firmware update: from the internet (client mode, through the router) or a file.
     fwUpdateRoutes(
         [] { return (!g_hostActive && !apModeActive && WiFi.status() == WL_CONNECTED) ; },
