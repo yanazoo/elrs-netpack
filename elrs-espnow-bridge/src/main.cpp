@@ -132,7 +132,9 @@ static uint32_t      linkWatchAt = 0;
 
 // Frames heard over ESP-NOW wait here for loop() to pass them to the host:
 // the receive callback runs in the WiFi task and must not block on the UART.
-#define RX_QUEUE_LEN 8
+// loop() can be busy for a few hundred ms sending a race's OSD (every pilot's
+// clock, three copies each): the queue must hold what arrives meanwhile.
+#define RX_QUEUE_LEN 16
 struct RxItem {
     uint8_t len;
     uint8_t data[250];
@@ -227,17 +229,36 @@ static void onDataRecv(const esp_now_recv_info_t *info, const uint8_t *data, int
 static void onDataRecv(const uint8_t *mac, const uint8_t *data, int len)
 {
 #endif
-    if (listenSet && !sameUid(mac, listenUid)) return;   // not the race director
+    if (listenSet)
+    {
+        if (!sameUid(mac, listenUid)) return;   // not the race director
+        // Only the switch. The RD's TX backpack also sends its CRSF telemetry
+        // (Backpack > Telemetry = ESPNOW) to this UID, many frames a second
+        // while the RD's radio is linked: they filled the queue while loop()
+        // was sending OSD, and the switch that came next was dropped (the
+        // race didn't start or stop). The host uses nothing else from here.
+        if (len < 9 || data[0] != '$' || data[1] != 'X' ||
+            (uint16_t)(data[4] | (data[5] << 8)) != MSP_ELRS_BACKPACK_SET_RECORDING_STATE) return;
+    }
     queueRx(data, len);
 }
 
-// loop(): pass what was heard to the host.
+// loop(): pass what was heard to the host. Also called between the copies
+// of an OSD burst and between the host's packets, so a switch isn't held
+// up (or dropped from a full queue) while a race's OSD goes out.
+static uint32_t rxDroppedLogged = 0;
 static void forwardRx()
 {
     while (rxHead != rxTail)
     {
         BRIDGE_SERIAL.write(rxQueue[rxHead].data, rxQueue[rxHead].len);
         rxHead = (rxHead + 1) % RX_QUEUE_LEN;
+    }
+    uint32_t d = rxDropped;
+    if (d != rxDroppedLogged)
+    {
+        Serial.printf("[rx] %lu frame(s) dropped: host link backed up\n", (unsigned long)(d - rxDroppedLogged));
+        rxDroppedLogged = d;
     }
 }
 
@@ -457,6 +478,7 @@ static void flushBurst()
     {
         uint32_t start = micros();
         for (uint8_t i = 0; i < burstLen; i++) sendOne(burst[i]);
+        forwardRx();
         uint32_t took = micros() - start;
         if (r + 1 < SEND_REPEATS && took < COPY_GAP_US) delayMicroseconds(COPY_GAP_US - took);
     }
@@ -597,6 +619,7 @@ void loop()
             mspPacket_t *pkt = mspFromS3.getReceivedPacket();
             handlePacketFromS3(pkt);
             mspFromS3.markPacketReceived();
+            forwardRx();
         }
     }
 
