@@ -212,6 +212,20 @@ netpack の XIAO（初回起動・WiFi 未設定時）：
 
 ---
 
+## 動画
+
+画像を押すと YouTube が開きます。
+
+**netpack の紹介**：Wi-Fiをもっと遠くまで｜FPV C5 Lap Timer × netpack 紹介
+
+[![netpack の紹介](https://img.youtube.com/vi/xqHjiv-NJxo/hqdefault.jpg)](https://youtu.be/xqHjiv-NJxo)
+
+**netpack の作り方**：netpack（ELRS-NETpack）の作り方｜配線から設定まで
+
+[![netpack の作り方](https://img.youtube.com/vi/gVAyy5HO1og/hqdefault.jpg)](https://youtu.be/gVAyy5HO1og)
+
+---
+
 ## 初期設定（netpack の XIAO）
 
 ソースの編集は不要です。設定はすべて Web 画面で行います。
