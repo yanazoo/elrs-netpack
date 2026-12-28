@@ -305,6 +305,17 @@ static void handlePacketFromUart(mspPacket_t *pkt)
     sendMspToTcp(pkt);
 }
 
+// The bridge -> FPV C5 Lap Timer: all that has come in.
+static void relayFromUart()
+{
+    while (uart.available()) {
+        if (mspFromUart.processReceivedByte(uart.read())) {
+            handlePacketFromUart(mspFromUart.getReceivedPacket());
+            mspFromUart.markPacketReceived();
+        }
+    }
+}
+
 // ── HTML helpers ──────────────────────────────────────────────────────────────
 
 // The netpack's WiFi in the header, drawn like FPV C5 Lap Timer's: client
@@ -1835,9 +1846,9 @@ void setup()
     // VBAT ピンのみ ADC 設定（全ピン一括は GPIO9 を入力化してしまうため不可）
     analogSetPinAttenuation(VBAT_ADC_PIN, ADC_11db);
 
-    // RX バッファを拡張（既定 256B）。loop() が一時的に詰まっても
-    // Wrover からのテレメトリ MSP を取りこぼさないようにする。
-    uart.setRxBufferSize(1024);
+    // RX バッファを拡張（既定 256B）。loop() が一時的に詰まっても（WiFi の
+    // 送信待ちなど）、ブリッジからの MSP を取りこぼさないようにする。
+    uart.setRxBufferSize(4096);
     uart.begin(UART_BAUD, SERIAL_8N1, UART_RX_PIN, UART_TX_PIN);
 
     loadPrefs();
@@ -1971,23 +1982,21 @@ void loop()
         }
     }
 
+    // FPV C5 Lap Timer -> the bridge. Its OSD can come in faster than the UART
+    // takes it (115200 bps) for seconds: at a race's start, every pilot's
+    // whole screen. What the bridge says is read after every frame all the
+    // same: left until the OSD was through, the race director's switch reached
+    // the timer up to 5 s late, and the full receive buffer lost frames. And
+    // the rest of loop() (WiFi, buzzer, LED) has its turn every 50 ms.
     if (tcpClient && tcpClient.connected()) {
-        while (tcpClient.available()) {
-            uint8_t b = tcpClient.read();
-            if (mspFromTcp.processReceivedByte(b)) {
-                mspPacket_t *pkt = mspFromTcp.getReceivedPacket();
-                handlePacketFromTcp(pkt);
+        uint32_t since = millis();
+        while (tcpClient.available() && millis() - since < 50) {
+            if (mspFromTcp.processReceivedByte(tcpClient.read())) {
+                handlePacketFromTcp(mspFromTcp.getReceivedPacket());
                 mspFromTcp.markPacketReceived();
+                relayFromUart();
             }
         }
     }
-
-    while (uart.available()) {
-        uint8_t b = uart.read();
-        if (mspFromUart.processReceivedByte(b)) {
-            mspPacket_t *pkt = mspFromUart.getReceivedPacket();
-            handlePacketFromUart(pkt);
-            mspFromUart.markPacketReceived();
-        }
-    }
+    relayFromUart();
 }
