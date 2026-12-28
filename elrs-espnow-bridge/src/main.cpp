@@ -3,6 +3,9 @@
 #include <esp_now.h>
 #include <esp_wifi.h>
 #include <esp_idf_version.h>
+#if __has_include(<esp_mac.h>)
+#include <esp_mac.h>
+#endif
 #include "msp.h"
 #include "msptypes.h"
 
@@ -49,6 +52,8 @@ static uint8_t sendAddress[6] = {0};
 static uint8_t bindAddress[6] = {0};
 static uint8_t appliedMac[6]  = {0};  // MAC currently applied via esp_wifi_set_mac
 static bool    macApplied     = false;
+static uint8_t ownMac[6]      = {0};  // the station interface's MAC from the factory
+static wifi_interface_t sendIf = WIFI_IF_STA;   // see "Answering for the race director"
 
 static MSP mspFromS3;      // parse bytes arriving from XIAO over UART
 static uint32_t hostErrors = 0;   // its broken frames so far
@@ -182,6 +187,25 @@ static volatile uint32_t txQueued = 0, txLeft = 0;
 #define MSP_BRIDGE_SYNC 0x0F06
 #define BRIDGE_CAP_SYNC 0x01
 
+// ── Answering for the race director ──────────────────────────────────────────
+// With Backpack > Telemetry on, the race director's radio sends to its own UID
+// all the time. A frame nobody answers is sent over and over, the next ones
+// wait behind it, and once the queue is full its backpack throws new ones
+// away: a flip of the switch, sent only once, was lost there. This ESP32
+// answers frames to its MAC, but while OSD goes out that is a pilot's UID. So
+// while the host listens for the race director, the WiFi's second interface
+// (the access point's) keeps the RD's UID as its MAC: the radio then answers
+// for both, whatever the station interface's MAC is at the moment. OSD for the
+// RD's own goggles goes out through it too (two interfaces can't have the
+// same MAC).
+// The access point is there for its address only: hidden, a random key, one
+// beacon every 10 s, no network behind it. If it can't be started, the bridge
+// answers as before: whenever the host has it on the RD's UID.
+#define BRIDGE_CAP_RD_ANSWER 0x02   // MSP_BRIDGE_SET_LISTEN's answer: it is on
+static bool    rdAnswer = false;
+static bool    rdAnswerFailed = false;   // not tried again until the host names another RD
+static uint8_t rdAnswerUid[6];
+
 // ── helpers ──────────────────────────────────────────────────────────────────
 
 static bool isNonZero(const uint8_t *addr)
@@ -195,6 +219,7 @@ static void registerBroadcastPeer()
     esp_now_peer_info_t p = {};
     memcpy(p.peer_addr, broadcastAddress, 6);
     p.channel = ESPNOW_CHANNEL;
+    p.ifidx = sendIf;
     p.encrypt = false;
     if (esp_now_add_peer(&p) != ESP_OK) Serial.println("[espnow] failed to add broadcast peer");
 }
@@ -567,6 +592,108 @@ static void flushBurst()
     burstLen = 0;
 }
 
+// ── Who the packets come from ────────────────────────────────────────────────
+
+static bool setStationMac(const uint8_t *mac)
+{
+    if (macApplied && sameUid(mac, appliedMac)) return true;
+    if (esp_wifi_set_mac(WIFI_IF_STA, mac) != ESP_OK) return false;
+    memcpy(appliedMac, mac, 6);
+    macApplied = true;
+    return true;
+}
+
+// Hidden, a key nobody knows, one beacon every 10 s: see "Answering for the
+// race director".
+static esp_err_t startAccessPoint()
+{
+    esp_wifi_set_storage(WIFI_STORAGE_RAM);   // nothing of this into the flash
+    wifi_config_t c = {};
+    c.ap.ssid_len = snprintf((char *)c.ap.ssid, sizeof c.ap.ssid, "elrs-bridge");
+    for (size_t i = 0; i < sizeof c.ap.password; i++) c.ap.password[i] = "0123456789abcdef"[random(16)];
+    c.ap.channel = ESPNOW_CHANNEL;
+    c.ap.authmode = WIFI_AUTH_WPA2_PSK;
+    c.ap.ssid_hidden = 1;   // and no answers to the phones' scans
+    c.ap.max_connection = 1;
+    c.ap.beacon_interval = 10000;
+    esp_err_t e = esp_wifi_set_mode(WIFI_MODE_APSTA);
+    if (e != ESP_OK) return e;
+    esp_wifi_set_bandwidth(WIFI_IF_AP, WIFI_BW_HT20);   // 20 MHz, as the station
+    return esp_wifi_set_config(WIFI_IF_AP, &c);
+}
+
+// Answer frames to the race director's UID from now on (nullptr: no longer).
+// useSendAddress() after it.
+static void setRdAnswer(const uint8_t *uid)
+{
+    if (uid ? (rdAnswer || rdAnswerFailed) && sameUid(uid, rdAnswerUid) : !rdAnswer) return;
+    waitSent(0, SEND_DRAIN_MS);
+    esp_err_t e = ESP_FAIL;
+    if (uid)
+    {
+        // Two interfaces can't have one MAC: the station off this UID first.
+        if (macApplied && sameUid(uid, appliedMac)) setStationMac(ownMac);
+        e = rdAnswer ? ESP_OK : startAccessPoint();
+        if (e == ESP_OK) e = esp_wifi_set_mac(WIFI_IF_AP, uid);
+        memcpy(rdAnswerUid, uid, 6);
+        if (e == ESP_OK) Serial.println("[rd] answering for the race director all the time");
+        else Serial.printf("[rd] no access point (0x%x): answering between the OSD only\n", (unsigned)e);
+    }
+    rdAnswer = e == ESP_OK;
+    rdAnswerFailed = uid && !rdAnswer;
+    if (!rdAnswer)
+    {
+        // The station is refused the MAC the access point had last, even with
+        // the access point off: that one gets its own back first.
+        uint8_t mac[6];
+        if (esp_read_mac(mac, ESP_MAC_WIFI_SOFTAP) == ESP_OK) esp_wifi_set_mac(WIFI_IF_AP, mac);
+        esp_wifi_set_mode(WIFI_MODE_STA);
+        esp_wifi_set_channel(ESPNOW_CHANNEL, WIFI_SECOND_CHAN_NONE);
+        sendIf = WIFI_IF_STA;
+    }
+    esp_wifi_set_max_tx_power(84);
+    reinitEspNow();
+}
+
+// Packets from now on come from sendAddress: the goggles only accept those
+// from their UID. The race director's own goggles get theirs through the
+// interface that has the RD's UID, the others through the station's.
+static void useSendAddress()
+{
+    if (!isNonZero(sendAddress)) return;
+    bool rd = rdAnswer && sameUid(sendAddress, rdAnswerUid);
+    const uint8_t *mac = rd ? ownMac : sendAddress;
+    wifi_interface_t ifx = rd ? WIFI_IF_AP : WIFI_IF_STA;
+    // 同じ UID なら MAC 変更 + ESP-NOW 再初期化をスキップする（毎秒の
+    // レースクロックで UID が変わらないときに loop() を止めないため）。
+    if (macApplied && sameUid(mac, appliedMac) && ifx == sendIf) return;
+    // The last pilot's packets first: on a busy channel some may still wait
+    // for their turn, and they'd be lost.
+    waitSent(0, SEND_DRAIN_MS);
+    sendIf = ifx;
+    bool ok = setStationMac(mac);
+    if (!ok && rdAnswer)
+    {
+        // Not expected. But without its UID no goggles show anything: go
+        // back to the station interface alone.
+        setRdAnswer(nullptr);
+        rdAnswerFailed = true;
+        ok = setStationMac(sendAddress);
+    }
+    reinitEspNow();
+    if (!ok)
+    {
+        // Nothing until the host names a pilot again, rather than this
+        // pilot's OSD on the goggles of the last one.
+        Serial.println("[uid] MAC not changed: burst dropped");
+        memset(sendAddress, 0, sizeof sendAddress);
+        return;
+    }
+    VLOG("[uid] set to [%d,%d,%d,%d,%d,%d]\n",
+        sendAddress[0], sendAddress[1], sendAddress[2],
+        sendAddress[3], sendAddress[4], sendAddress[5]);
+}
+
 // ── MSP packet handler (packets received from XIAO via UART) ─────────────────
 
 static void handlePacketFromS3(mspPacket_t *pkt)
@@ -589,27 +716,7 @@ static void handlePacketFromS3(mspPacket_t *pkt)
 
         // The previous pilot's burst is complete: send it with its MAC.
         flushBurst();
-        if (isNonZero(sendAddress))
-        {
-            // 同じ UID なら MAC 変更 + ESP-NOW 再初期化をスキップする（毎秒の
-            // レースクロックで UID が変わらないときに loop() を止めないため）。
-            if (!macApplied || memcmp(sendAddress, appliedMac, 6) != 0)
-            {
-                // Take the pilot's UID as this ESP32's MAC: the goggles only
-                // accept packets from it (and the race director's switch is
-                // sent to it, so the bridge hears it while on the RD's UID).
-                // The last pilot's packets first: on a busy channel some may
-                // still wait for their turn, and they'd be lost.
-                waitSent(0, SEND_DRAIN_MS);
-                esp_wifi_set_mac(WIFI_IF_STA, sendAddress);
-                reinitEspNow();
-                memcpy(appliedMac, sendAddress, 6);
-                macApplied = true;
-                VLOG("[uid] set to [%d,%d,%d,%d,%d,%d]\n",
-                    sendAddress[0], sendAddress[1], sendAddress[2],
-                    sendAddress[3], sendAddress[4], sendAddress[5]);
-            }
-        }
+        useSendAddress();
         break;
     }
     case MSP_BRIDGE_SET_LISTEN:
@@ -617,7 +724,10 @@ static void handlePacketFromS3(mspPacket_t *pkt)
         flushBurst();
         listenSet = pkt->payloadSize >= 6;
         for (int i = 0; i < 6 && listenSet; i++) listenUid[i] = pkt->readByte();
+        listenUid[0] &= ~0x01;  // clear multicast bit: it becomes a MAC (setRdAnswer)
         updateSniff();
+        setRdAnswer(listenSet ? listenUid : nullptr);
+        useSendAddress();
         // Answer, so the host knows the filter is on (payload: 1 = on) and
         // what else this bridge can do.
         mspPacket_t resp;
@@ -625,7 +735,7 @@ static void handlePacketFromS3(mspPacket_t *pkt)
         resp.makeResponse();
         resp.function = MSP_BRIDGE_SET_LISTEN;
         resp.addByte(listenSet ? 1 : 0);
-        resp.addByte(BRIDGE_CAP_SYNC);
+        resp.addByte(BRIDGE_CAP_SYNC | (rdAnswer ? BRIDGE_CAP_RD_ANSWER : 0));
         sendToHost(resp);
         break;
     }
@@ -699,6 +809,7 @@ void setup()
     // WiFi in STA mode but NOT connected to any AP — ESP-NOW only
     WiFi.mode(WIFI_STA);
     WiFi.disconnect();
+    esp_read_mac(ownMac, ESP_MAC_WIFI_STA);
 #if CONFIG_SOC_WIFI_SUPPORT_5G || CONFIG_IDF_TARGET_ESP32C5
     // Dual-band chips (ESP32-C5): 2.4 GHz only, as the backpacks.
     esp_wifi_set_band_mode(WIFI_BAND_MODE_2G_ONLY);
