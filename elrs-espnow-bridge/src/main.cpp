@@ -22,6 +22,14 @@
 #define BRIDGE_SERIAL Serial2
 #endif
 #define UART_BAUD    115200
+// The host's buffers. A race's OSD can come in faster than a busy channel 1
+// takes it (20 pilots' radios sending telemetry, three copies of every
+// packet): 4 KB overflowed, and rows went to the wrong pilot. Not much more
+// than this either: what waits here is old by the time it goes out (a host
+// that uses MSP_BRIDGE_SYNC never has more than two bursts here). To the
+// host: what was heard is written without waiting for the UART.
+#define HOST_RX_BUF  8192
+#define HOST_TX_BUF  2048
 
 // Per-packet / per-UID-switch logging. Off by default: a lap timer switches
 // UID several times a second (one burst per pilot for the race clock), and
@@ -43,6 +51,7 @@ static uint8_t appliedMac[6]  = {0};  // MAC currently applied via esp_wifi_set_
 static bool    macApplied     = false;
 
 static MSP mspFromS3;      // parse bytes arriving from XIAO over UART
+static uint32_t hostErrors = 0;   // its broken frames so far
 static MSP mspFromEspnow;  // parse bytes arriving from backpack over ESP-NOW
 
 // ── Sending: connectionless, every burst three times ────────────────────────
@@ -71,6 +80,8 @@ static MSP mspFromEspnow;  // parse bytes arriving from backpack over ESP-NOW
 #define BURST_MAX      32    // packets in one burst (a full screen is ~20)
 #define BURST_IDLE_MS  20    // a host that doesn't end its bursts: send after this quiet
 #define SEND_CB_TIMEOUT_MS 10
+#define SEND_IN_FLIGHT 4     // at most this many packets handed to the radio at once
+#define SEND_DRAIN_MS  100   // before the MAC changes: let the last ones leave
 #define MSP_MAX_FRAME  (MSP_PORT_INBUF_SIZE + 9)  // $X< + header(5) + payload + crc
 
 static const uint8_t broadcastAddress[6] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
@@ -105,7 +116,7 @@ static uint8_t listenUid[6];
 #define LINK_WATCH_HOLD_MS   20000   // off again without a refresh from the host
 #define LINK_REPORT_EVERY_MS 1000    // per UID, or at once when it links / unlinks
 #define LINK_FORGET_MS       5000    // nothing heard from a UID for this long
-#define LINK_SLOTS             16
+#define LINK_SLOTS             48    // more radios than a meeting has: with fewer, they push each other out
 // While watching, also: the TX's VTX settings (Lua VTX Administrator), which
 // the TX sends when it links and the backpack passes on to the goggles at the
 // same UID (MSP_SET_VTX_CONFIG). Reported at once: MSP_BRIDGE_VTX_REPORT,
@@ -113,7 +124,7 @@ static uint8_t listenUid[6];
 // or a frequency in MHz, little-endian).
 #define MSP_BRIDGE_VTX_REPORT  0x0F05
 #define MSP_SET_VTX_CONFIG     89
-#define VTX_QUEUE              8
+#define VTX_QUEUE              32    // one entry per radio waiting to be reported
 struct VtxSeen { uint8_t uid[6]; uint8_t b0, b1; };
 static VtxSeen  vtxQ[VTX_QUEUE];
 static volatile uint8_t vtxHead = 0, vtxTail = 0;   // written under linkMux
@@ -155,7 +166,21 @@ struct BurstPkt {
 static BurstPkt      burst[BURST_MAX];
 static uint8_t       burstLen    = 0;
 static uint32_t      burstLastMs = 0;
-static volatile bool txDone      = false;
+// Packets handed to the radio (txQueued, written by loop() only) and those
+// that have left it (txLeft, written by the send callback only, in the WiFi
+// task): equal = nothing waiting.
+static volatile uint32_t txQueued = 0, txLeft = 0;
+
+// ── Pacing the host ──────────────────────────────────────────────────────────
+// The host may end each pilot's burst with MSP_BRIDGE_SYNC [n]: answered with
+// the same [n] once everything before it has gone out over the radio. A host
+// that waits for the answers never gets more than a burst or two ahead, so on
+// a busy channel the goggles get the newest screen, not one from a queue
+// seconds old. MSP_BRIDGE_SET_LISTEN's answer says the bridge does this
+// (second byte, bit 0). A host that sends none (RotorHazard's vrxc_elrs) is
+// served as before.
+#define MSP_BRIDGE_SYNC 0x0F06
+#define BRIDGE_CAP_SYNC 0x01
 
 // ── helpers ──────────────────────────────────────────────────────────────────
 
@@ -189,36 +214,44 @@ static void onDataSent(const uint8_t * /*mac*/, esp_now_send_status_t status)
 {
     // Broadcast: no ACK, so this only says the packet has left the radio.
     (void)status;
-    txDone = true;
+    txLeft = txLeft + 1;
 }
 
 // The race director's frames reach the host two ways (see onSniff): through
 // ESP-NOW while the bridge is on the RD's UID, and sniffed. The same frame
 // heard again within RX_DEDUP_MS (the other way, or the sender's retries of
-// an unanswered frame) is passed on once. A switch flipped back and forth
-// is a different frame each time, so it still goes through.
+// an unanswered frame) is passed on once. Hearing it again starts the time
+// over. A switch flipped back and forth is a different frame each time, so it
+// still goes through.
+// On a busy channel the retries of one flip can be heard further apart than
+// that. onSniff knows them for certain (`retry`): passed on again, a push
+// button pressed once would start the race and stop it a second later.
 #define RX_DEDUP_MS 500
 static uint8_t  lastRx[16];
 static uint8_t  lastRxLen = 0;
 static uint32_t lastRxAt = 0;
 
 // WiFi task (receive and sniff callbacks): queue a frame for the host.
-static void queueRx(const uint8_t *data, int len)
+static void queueRx(const uint8_t *data, int len, bool retry = false)
 {
     if (len <= 0 || len > (int)sizeof(rxQueue[0].data)) return;
     uint32_t now = millis();
-    if (len <= (int)sizeof lastRx)
+    if (len == lastRxLen && memcmp(data, lastRx, len) == 0 && (retry || now - lastRxAt < RX_DEDUP_MS))
     {
-        if (len == lastRxLen && now - lastRxAt < RX_DEDUP_MS && memcmp(data, lastRx, len) == 0) return;
-        memcpy(lastRx, data, len);
-        lastRxLen = (uint8_t)len;
         lastRxAt = now;
+        return;
     }
     uint8_t next = (rxTail + 1) % RX_QUEUE_LEN;
     if (next == rxHead) { rxDropped = rxDropped + 1; return; }          // host link backed up
     rxQueue[rxTail].len = (uint8_t)len;
     memcpy(rxQueue[rxTail].data, data, len);
     rxTail = next;
+    if (len <= (int)sizeof lastRx)
+    {
+        memcpy(lastRx, data, len);
+        lastRxLen = (uint8_t)len;
+        lastRxAt = now;
+    }
 }
 
 #if ESP_ARDUINO_VERSION_MAJOR >= 3
@@ -328,19 +361,30 @@ static void onSniff(void *buf, wifi_promiscuous_pkt_type_t type)
         // and during the OSD bursts that is a pilot's UID: the flip was
         // missed. Sniffed, it is heard whatever the bridge's MAC is (and
         // again in each retry the TX backpack makes while nobody answers).
-        if (sameUid(f + 4, listenUid) || sameUid(f + 10, listenUid)) queueRx(b, 9 + sz);
+        if (!sameUid(f + 4, listenUid) && !sameUid(f + 10, listenUid)) return;
+        // A retry is the same frame over again: its sequence number and the
+        // four random bytes ESP-NOW gives each frame are those of the last.
+        static uint8_t lastId[6];
+        uint8_t id[6] = {f[22], f[23], f[28], f[29], f[30], f[31]};
+        bool retry = memcmp(id, lastId, sizeof id) == 0;
+        memcpy(lastId, id, sizeof id);
+        queueRx(b, 9 + sz, retry);
         return;
     }
     if (fn == MSP_SET_VTX_CONFIG)
     {
+        // One entry per radio: the retries of a frame nobody answers would
+        // fill the queue and push out the other pilots' settings.
         portENTER_CRITICAL(&linkMux);
+        uint8_t i = vtxTail;
+        while (i != vtxHead && !sameUid(vtxQ[i].uid, f + 4)) i = (uint8_t)((i + 1) % VTX_QUEUE);
         uint8_t next = (uint8_t)((vtxHead + 1) % VTX_QUEUE);
-        if (next != vtxTail)
+        if (i != vtxHead || next != vtxTail)
         {
-            memcpy(vtxQ[vtxHead].uid, f + 4, 6);
-            vtxQ[vtxHead].b0 = b[8];
-            vtxQ[vtxHead].b1 = b[9];
-            vtxHead = next;
+            memcpy(vtxQ[i].uid, f + 4, 6);
+            vtxQ[i].b0 = b[8];
+            vtxQ[i].b1 = b[9];
+            if (i == vtxHead) vtxHead = next;
         }
         portEXIT_CRITICAL(&linkMux);
         return;
@@ -395,11 +439,17 @@ static void sendToHost(mspPacket_t &pkt)
 }
 
 // loop(): report each UID heard, at once when it links or unlinks, else
-// once a second; drop UIDs not heard for LINK_FORGET_MS.
+// once a second; drop UIDs not heard for LINK_FORGET_MS. Also called while
+// bursts go out (serviceHost): with the host's OSD waiting without a pause,
+// loop() didn't come round for many seconds, no radio was reported, and the
+// timer showed every link as lost.
 static void reportLinks()
 {
     if (!linkWatch) return;
+    static uint32_t lastRun = 0;
     uint32_t now = millis();
+    if (now - lastRun < 10) return;
+    lastRun = now;
     if (now - linkWatchAt > LINK_WATCH_HOLD_MS) { setLinkWatch(false); return; }
     for (;;)
     {
@@ -446,11 +496,20 @@ static void reportLinks()
     }
 }
 
+// What was heard goes to the host: between the copies of a burst and between
+// the host's packets, whatever else is going on.
+static void serviceHost()
+{
+    forwardRx();
+    reportLinks();
+}
+
 // ── ESP-NOW init ──────────────────────────────────────────────────────────────
 
 static void reinitEspNow()
 {
     esp_now_deinit();
+    txQueued = txLeft;   // nothing is waiting now, and no callback will come for it
     if (esp_now_init() != ESP_OK) { Serial.println("[espnow] init failed"); return; }
     esp_now_register_send_cb(onDataSent);
     esp_now_register_recv_cb(onDataRecv);
@@ -461,12 +520,30 @@ static void reinitEspNow()
 
 // ── Bursts ───────────────────────────────────────────────────────────────────
 
+// Wait until at most `left` packets are still with the radio.
+static bool waitSent(int32_t left, uint32_t timeoutMs)
+{
+    uint32_t start = millis();
+    while ((int32_t)(txQueued - txLeft) > left)
+    {
+        if (millis() - start >= timeoutMs) return false;
+        delayMicroseconds(100);
+    }
+    return true;
+}
+
 static void sendOne(const BurstPkt &p)
 {
-    txDone = false;
-    if (esp_now_send(broadcastAddress, p.data, p.len) != ESP_OK) return;   // queue full: next copy
-    uint32_t start = millis();
-    while (!txDone && millis() - start < SEND_CB_TIMEOUT_MS) delayMicroseconds(100);
+    // A busy channel: not more than the radio holds. Not one gone in all that
+    // time: a callback got lost, count from here.
+    if (!waitSent(SEND_IN_FLIGHT - 1, SEND_DRAIN_MS)) txQueued = txLeft;
+    txQueued = txQueued + 1;   // before the call: the callback may come first
+    if (esp_now_send(broadcastAddress, p.data, p.len) != ESP_OK)
+    {
+        txQueued = txQueued - 1;   // not taken: next copy
+        return;
+    }
+    waitSent(0, SEND_CB_TIMEOUT_MS);
 }
 
 // Send the collected burst SEND_REPEATS times (under the MAC it was collected
@@ -477,8 +554,12 @@ static void flushBurst()
     for (int r = 0; r < SEND_REPEATS; r++)
     {
         uint32_t start = micros();
-        for (uint8_t i = 0; i < burstLen; i++) sendOne(burst[i]);
-        forwardRx();
+        for (uint8_t i = 0; i < burstLen; i++)
+        {
+            sendOne(burst[i]);
+            forwardRx();
+        }
+        serviceHost();
         uint32_t took = micros() - start;
         if (r + 1 < SEND_REPEATS && took < COPY_GAP_US) delayMicroseconds(COPY_GAP_US - took);
     }
@@ -517,6 +598,9 @@ static void handlePacketFromS3(mspPacket_t *pkt)
                 // Take the pilot's UID as this ESP32's MAC: the goggles only
                 // accept packets from it (and the race director's switch is
                 // sent to it, so the bridge hears it while on the RD's UID).
+                // The last pilot's packets first: on a busy channel some may
+                // still wait for their turn, and they'd be lost.
+                waitSent(0, SEND_DRAIN_MS);
                 esp_wifi_set_mac(WIFI_IF_STA, sendAddress);
                 reinitEspNow();
                 memcpy(appliedMac, sendAddress, 6);
@@ -534,16 +618,27 @@ static void handlePacketFromS3(mspPacket_t *pkt)
         listenSet = pkt->payloadSize >= 6;
         for (int i = 0; i < 6 && listenSet; i++) listenUid[i] = pkt->readByte();
         updateSniff();
-        // Answer, so the host knows the filter is on (payload: 1 = on).
+        // Answer, so the host knows the filter is on (payload: 1 = on) and
+        // what else this bridge can do.
         mspPacket_t resp;
         resp.reset();
         resp.makeResponse();
         resp.function = MSP_BRIDGE_SET_LISTEN;
         resp.addByte(listenSet ? 1 : 0);
-        MSP msp;
-        uint8_t buf[MSP_MAX_FRAME];
-        uint8_t size = msp.getTotalPacketSize(&resp);
-        if (size <= MSP_MAX_FRAME && msp.convertToByteArray(&resp, buf)) BRIDGE_SERIAL.write(buf, size);
+        resp.addByte(BRIDGE_CAP_SYNC);
+        sendToHost(resp);
+        break;
+    }
+    case MSP_BRIDGE_SYNC:
+    {
+        flushBurst();
+        waitSent(0, SEND_DRAIN_MS);
+        mspPacket_t resp;
+        resp.reset();
+        resp.makeResponse();
+        resp.function = MSP_BRIDGE_SYNC;
+        resp.addByte(pkt->payloadSize >= 1 ? pkt->readByte() : 0);
+        sendToHost(resp);
         break;
     }
     case MSP_BRIDGE_LINK_WATCH:
@@ -564,7 +659,14 @@ static void handlePacketFromS3(mspPacket_t *pkt)
         // Forward all other MSP packets via ESP-NOW to the backpack
         if (!isNonZero(sendAddress))
         {
-            Serial.printf("[espnow] no peer yet, drop MSP 0x%04X\n", pkt->function);
+            // Once a second at most: a line per dropped packet would hold up
+            // loop() (the log port waits when nobody reads it).
+            static uint32_t loggedAt = 0;
+            if (!loggedAt || millis() - loggedAt >= 1000)
+            {
+                Serial.printf("[espnow] no peer yet, drop MSP 0x%04X\n", pkt->function);
+                loggedAt = millis();
+            }
             break;
         }
         MSP msp;
@@ -589,7 +691,8 @@ void setup()
     // RX バッファを拡張（既定 256B）。ESP-NOW 再初期化などで loop() が
     // 一時的に止まっても、XIAO からの OSD バースト（1 ラップ 300B 超）を
     // 取りこぼさないようにする。XIAO 側と同じ対策。
-    BRIDGE_SERIAL.setRxBufferSize(4096);
+    BRIDGE_SERIAL.setRxBufferSize(HOST_RX_BUF);
+    BRIDGE_SERIAL.setTxBufferSize(HOST_TX_BUF);
     BRIDGE_SERIAL.begin(UART_BAUD, SERIAL_8N1, UART_RX_PIN, UART_TX_PIN);
     Serial.printf("[boot] ESP-NOW bridge (UART RX=GPIO%d TX=GPIO%d)\n", UART_RX_PIN, UART_TX_PIN);
 
@@ -619,12 +722,21 @@ void loop()
             mspPacket_t *pkt = mspFromS3.getReceivedPacket();
             handlePacketFromS3(pkt);
             mspFromS3.markPacketReceived();
-            forwardRx();
+            serviceHost();
+        }
+        if (mspFromS3.errors() != hostErrors)
+        {
+            // Bytes are missing (the buffer overflowed, a bad wire), maybe
+            // the next pilot's SET_SEND_UID among them: what follows could
+            // be for other goggles. What came before the gap goes out, the
+            // rest waits until the host names a pilot again.
+            hostErrors = mspFromS3.errors();
+            flushBurst();
+            memset(sendAddress, 0, sizeof sendAddress);
         }
     }
 
-    forwardRx();
-    reportLinks();
+    serviceHost();
 
     // A host that never sends the closing SET_SEND_UID: the burst ends when
     // the UART goes quiet.

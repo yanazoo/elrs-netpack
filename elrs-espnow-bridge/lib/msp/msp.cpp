@@ -16,10 +16,11 @@ bool MSP::processReceivedByte(uint8_t c)
     {
     case MSP_IDLE:
         if (c == '$') m_inputState = MSP_HEADER_START;
+        else          m_errors++;
         break;
     case MSP_HEADER_START:
         if (c == 'X') m_inputState = MSP_HEADER_X;
-        else          m_inputState = MSP_IDLE;
+        else        { m_inputState = MSP_IDLE; m_errors++; }
         break;
     case MSP_HEADER_X:
         m_inputState = MSP_HEADER_V2_NATIVE;
@@ -28,7 +29,7 @@ bool MSP::processReceivedByte(uint8_t c)
         m_crc = 0;
         if      (c == '<') m_packet.type = MSP_PACKET_COMMAND;
         else if (c == '>') m_packet.type = MSP_PACKET_RESPONSE;
-        else { m_packet.type = MSP_PACKET_UNKNOWN; m_inputState = MSP_IDLE; }
+        else { m_packet.type = MSP_PACKET_UNKNOWN; m_inputState = MSP_IDLE; m_errors++; }
         break;
     case MSP_HEADER_V2_NATIVE:
         m_inputBuffer[m_offset++] = c;
@@ -47,6 +48,7 @@ bool MSP::processReceivedByte(uint8_t c)
             {
                 Serial.printf("[msp] oversized payload %u, dropping\n", m_packet.payloadSize);
                 m_inputState = MSP_IDLE;
+                m_errors++;
                 break;
             }
             m_inputState = (m_packet.payloadSize == 0) ? MSP_CHECKSUM_V2_NATIVE
@@ -60,7 +62,7 @@ bool MSP::processReceivedByte(uint8_t c)
         break;
     case MSP_CHECKSUM_V2_NATIVE:
         if (m_crc == c) m_inputState = MSP_COMMAND_RECEIVED;
-        else { Serial.printf("[msp] CRC error: got %d expected %d\n", c, m_crc); m_inputState = MSP_IDLE; }
+        else { Serial.printf("[msp] CRC error: got %d expected %d\n", c, m_crc); m_inputState = MSP_IDLE; m_errors++; }
         break;
     default:
         m_inputState = MSP_IDLE;

@@ -101,6 +101,9 @@ public:
     void markPacketReceived();
     uint8_t convertToByteArray(mspPacket_t *packet, uint8_t *byteArray);
     uint8_t getTotalPacketSize(mspPacket_t *packet);
+    // Goes up when bytes are missing or wrong: a frame with a bad CRC or
+    // size, or anything between two frames.
+    uint32_t errors() const { return m_errors; }
 
 private:
     mspState_e m_inputState;
@@ -108,4 +111,5 @@ private:
     uint8_t m_inputBuffer[MSP_PORT_INBUF_SIZE];
     mspPacket_t m_packet;
     uint8_t m_crc;
+    uint32_t m_errors = 0;
 };
