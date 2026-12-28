@@ -10,6 +10,17 @@
 
 ---
 
+## 動画
+
+画像を押すと YouTube が開きます。
+
+| **netpack の紹介** | **netpack の作り方** |
+|:---:|:---:|
+| <a href="https://youtu.be/xqHjiv-NJxo"><img src="https://img.youtube.com/vi/xqHjiv-NJxo/hqdefault.jpg" width="320" alt="netpack の紹介"></a> | <a href="https://youtu.be/gVAyy5HO1og"><img src="https://img.youtube.com/vi/gVAyy5HO1og/hqdefault.jpg" width="320" alt="netpack の作り方"></a> |
+| Wi-Fiをもっと遠くまで｜FPV C5 Lap Timer × netpack 紹介 | netpack（ELRS-NETpack）の作り方｜配線から設定まで |
+
+---
+
 ## 概要
 
 **[FPV C5 Lap Timer](https://github.com/yanazoo/FPV-C5-Lap-Timer)** が送るゴーグルの OSD・レースの合図（MSP パケット）を、WiFi（TCP）で受け取り、**ELRS VRx バックパック**（FPV ゴーグル）へ ESP-NOW で届けるシステムです。2 台のボードで作ります。
@@ -209,20 +220,6 @@ netpack の XIAO（初回起動・WiFi 未設定時）：
 [espnow] (re)initialized
 [boot] ready
 ```
-
----
-
-## 動画
-
-画像を押すと YouTube が開きます。
-
-**netpack の紹介**：Wi-Fiをもっと遠くまで｜FPV C5 Lap Timer × netpack 紹介
-
-[![netpack の紹介](https://img.youtube.com/vi/xqHjiv-NJxo/hqdefault.jpg)](https://youtu.be/xqHjiv-NJxo)
-
-**netpack の作り方**：netpack（ELRS-NETpack）の作り方｜配線から設定まで
-
-[![netpack の作り方](https://img.youtube.com/vi/gVAyy5HO1og/hqdefault.jpg)](https://youtu.be/gVAyy5HO1og)
 
 ---
 
