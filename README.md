@@ -21,6 +21,18 @@
 
 ---
 
+## 使用時のイメージ
+
+モバイルバッテリーの上に載せて使います（3D モデルで作ったイメージ画像です）。
+
+| 前から | USB 側から |
+|:---:|:---:|
+| <img src="hardware/case/images/in_use_front.png" width="400" alt="使用時のイメージ（前から）"> | <img src="hardware/case/images/in_use_usb.png" width="400" alt="使用時のイメージ（USB 側から）"> |
+
+ケースの作り方は [netpack のケース](hardware/case/README.md) を見てください（3D プリント用。試し刷り前です）。
+
+---
+
 ## 概要
 
 **[FPV C5 Lap Timer](https://github.com/yanazoo/FPV-C5-Lap-Timer)** が送るゴーグルの OSD・レースの合図（MSP パケット）を、WiFi（TCP）で受け取り、**ELRS VRx バックパック**（FPV ゴーグル）へ ESP-NOW で届けるシステムです。2 台のボードで作ります。
@@ -100,6 +112,7 @@
 | （代わりに）XIAO ESP32-C5 または ESP32 Wrover-E | XIAO ESP32-C5（小型、v2.2.1）、ESP32 Wrover-E（4 MB 以上の Flash の ESP32 開発ボードなら可） |
 | ジャンパーワイヤー 3 本 | TX / RX / GND |
 | USB ケーブル | 書き込み・給電用（データ転送対応） |
+| （任意）3D プリントのケース | XIAO ESP32-S3 ＋ C3 用。[netpack のケース](hardware/case/README.md)を参照 |
 | （任意）アクティブブザー・LED・抵抗・スイッチ・LiPo | [ブザー・LED・スイッチ](#ブザーledモード切り替えスイッチ電圧監視任意)を参照 |
 
 ---
