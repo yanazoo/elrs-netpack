@@ -48,13 +48,15 @@ XIAO ESP32S3 と XIAO ESP32C3 を線でつないだ netpack 用のケースで�
 
 | ファイル | 内容 |
 |---|---|
-| `netpack_case_abs.3mf` | 箱とふた。Bambu Studio 用（ABS、壁 4 周、充填 30%） |
+| `netpack_case_abs.3mf` | 箱とふた。Bambu Studio 用（ABS、台 256 mm の機種、壁 4 周、充填 30%） |
+| `netpack_case_a1mini_pla.3mf` | 箱とふた。A1 mini 用（PLA、壁 4 周、充填 30%） |
 | `base.stl` / `lid.stl` | 箱 / ふた（印刷する向き） |
 | `netpack_case.step` | 組み立てた状態の 3D データ（寸法を変えたい時に） |
 
 ## 印刷
 
 - **材料**：ABS を想定しています。約 19 g です。PLA でも、計算上は強さが足ります。
+- **A1 mini の場合**：Bambu Studio の A1 mini には ABS の設定がありません。PLA と、A1 mini 用のファイルを使ってください。PETG は、計算でタイマー用ケースの一部が目標の強さに届かなかったので、勧めません。
 - **ABS の注意**：囲いのあるプリンターで、ブリムを付けて印刷します。においが出るので換気してください。
 - **PLA の注意**：PLA は 55〜60 ℃ほどで柔らかくなるので、夏の車内に置かないでください。
 
