@@ -119,6 +119,10 @@
 
 ## 配線（netpack の XIAO ↔ ブリッジ）
 
+![netpack の配線図](docs/images/wiring.png)
+
+図は XIAO ESP32-C3 をブリッジにした通常版です（ブザー・LED・スイッチは任意）。
+
 TX と RX は**交差**させます。
 
 | netpack の XIAO（S3） | 向き | **XIAO ESP32-C3**（おすすめ） | XIAO ESP32-C5（代わりに） | ESP32-C5 汎用（代わりに） | ESP32 Wrover-E（代わりに） |
