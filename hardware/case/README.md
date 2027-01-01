@@ -64,6 +64,8 @@ XIAO ESP32S3 と XIAO ESP32C3 を線でつないだ netpack 用のケースで�
 
 ## 配線
 
+![netpack の配線図](../../docs/images/wiring.png)
+
 netpack の [配線](../../README.md#配線netpack-の-xiao--ブリッジ) と [ブザー・LED・スイッチ](../../README.md#ブザーledモード切り替えスイッチ電圧監視任意)のとおりです。このケースで使うのは次の線です。
 
 | S3 | つなぐ先 |
