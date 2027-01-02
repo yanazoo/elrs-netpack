@@ -27,9 +27,9 @@
 
 | 前から | USB 側から |
 |:---:|:---:|
-| <img src="hardware/case/images/in_use_front.png" width="400" alt="使用時のイメージ（前から）"> | <img src="hardware/case/images/in_use_usb.png" width="400" alt="使用時のイメージ（USB 側から）"> |
+| <img src="hardware/case/images/in_use_front.png" width="400" alt="使用時のイメージ（前から）"> | <img src="hardware/case/images/in_use_back.png" width="400" alt="使用時のイメージ（後ろから）"> |
 
-ケースの作り方は [netpack のケース](hardware/case/README.md) を見てください（3D プリント用。試し刷り前です）。
+ケースの作り方は [netpack のケース](hardware/case/README.md) を見てください（3D プリント用。85 × 31 × 10 mm）。
 
 ---
 
